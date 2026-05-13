@@ -1,0 +1,302 @@
+"""
+Chemical Equation Balancer
+Balances chemical equations using linear algebra (null space method).
+Supports standard chemical formulas with parentheses, hydrates, and charges.
+
+Usage:
+    python balance_equation.py
+    python balance_equation.py "H2 + O2 -> H2O"
+"""
+
+import re
+import sys
+from fractions import Fraction
+from math import gcd
+from functools import reduce
+
+
+
+
+def parse_formula(formula: str) -> dict[str, int]:
+    """
+    Parse a chemical formula string into a dict of {element: count}.
+    Handles nested parentheses, e.g. Ca3(PO4)2, Fe2(SO4)3·6H2O
+    """
+    formula = formula.strip().replace("·", ".").replace("•", ".")
+    # Handle hydrates: CuSO4·5H2O → CuSO4 + 5H2O flattened
+    parts = formula.split(".")
+    total: dict[str, int] = {}
+    for part in parts:
+        # Optional leading coefficient (e.g. 5H2O)
+        m = re.match(r'^(\d+)(.*)', part)
+        multiplier = 1
+        if m:
+            multiplier = int(m.group(1))
+            part = m.group(2)
+        counts = _parse_group(part, 0)[0]
+        for el, cnt in counts.items():
+            total[el] = total.get(el, 0) + cnt * multiplier
+    return total
+
+
+def _parse_group(formula: str, idx: int) -> tuple[dict, int]:
+    counts: dict[str, int] = {}
+    n = len(formula)
+    while idx < n:
+        c = formula[idx]
+        if c == "(":
+            sub, idx = _parse_group(formula, idx + 1)
+            num, idx = _read_number(formula, idx)
+            for el, cnt in sub.items():
+                counts[el] = counts.get(el, 0) + cnt * num
+        elif c == ")":
+            idx += 1
+            break
+        elif c.isupper():
+            el, idx = _read_element(formula, idx)
+            num, idx = _read_number(formula, idx)
+            counts[el] = counts.get(el, 0) + num
+        else:
+            idx += 1  # skip unexpected chars
+    return counts, idx
+
+
+def _read_element(formula: str, idx: int) -> tuple[str, int]:
+    end = idx + 1
+    while end < len(formula) and formula[end].islower():
+        end += 1
+    return formula[idx:end], end
+
+
+def _read_number(formula: str, idx: int) -> tuple[int, int]:
+    start = idx
+    while idx < len(formula) and formula[idx].isdigit():
+        idx += 1
+    return (int(formula[start:idx]) if idx > start else 1), idx
+
+
+
+def rref(matrix: list[list[Fraction]]) -> list[list[Fraction]]:
+    """Reduced row echelon form (in-place, returns matrix)."""
+    rows, cols = len(matrix), len(matrix[0])
+    pivot_row = 0
+    for col in range(cols):
+        # Find pivot
+        found = -1
+        for row in range(pivot_row, rows):
+            if matrix[row][col] != 0:
+                found = row
+                break
+        if found == -1:
+            continue
+        matrix[pivot_row], matrix[found] = matrix[found], matrix[pivot_row]
+        # Scale pivot row
+        scale = matrix[pivot_row][col]
+        matrix[pivot_row] = [v / scale for v in matrix[pivot_row]]
+        # Eliminate column
+        for row in range(rows):
+            if row != pivot_row and matrix[row][col] != 0:
+                factor = matrix[row][col]
+                matrix[row] = [matrix[row][c] - factor * matrix[pivot_row][c]
+                                for c in range(cols)]
+        pivot_row += 1
+    return matrix
+
+
+def null_space_integer(matrix: list[list[Fraction]]) -> list[int] | None:
+    """
+    Find one integer null-space vector of the matrix.
+    Returns None if no non-trivial solution exists.
+    """
+    rows, cols = len(matrix), len(matrix[0])
+    augmented = [row[:] for row in matrix]
+    rref(augmented)
+
+
+    pivot_cols: dict[int, int] = {}  # col -> row
+    for r in range(rows):
+        for c in range(cols):
+            if augmented[r][c] != 0:
+                pivot_cols[c] = r
+                break
+
+    free_cols = [c for c in range(cols) if c not in pivot_cols]
+    if not free_cols:
+        return None  # only trivial solution
+
+    free_var = {c: Fraction(0) for c in range(cols)}
+    free_var[free_cols[0]] = Fraction(1)
+
+    solution = [Fraction(0)] * cols
+    for c in free_cols:
+        solution[c] = free_var[c]
+
+    for c, r in pivot_cols.items():
+        val = Fraction(0)
+        for k in range(cols):
+            if k != c:
+                val -= augmented[r][k] * solution[k]
+        solution[c] = val
+
+
+    denoms = [v.denominator for v in solution]
+    lcm_d = reduce(lambda a, b: a * b // gcd(a, b), denoms)
+    int_sol = [int(v * lcm_d) for v in solution]
+
+
+    g = reduce(gcd, [abs(x) for x in int_sol if x != 0])
+    int_sol = [x // g for x in int_sol]
+
+    if any(x <= 0 for x in int_sol):
+        int_sol = [-x for x in int_sol]
+
+    return int_sol
+
+
+
+
+def balance(equation: str) -> str:
+    """
+    Balance a chemical equation.
+    Accepts arrows: ->, →, =, ⇒, ⟶
+    Accepts + as compound separator.
+    Returns the balanced equation string.
+    """
+
+    eq = re.sub(r'\s*(->|→|⇒|⟶|=)\s*', ' >> ', equation).strip()
+    if ">>" not in eq:
+        raise ValueError("No reaction arrow found. Use ->, =, or →")
+
+    lhs_str, rhs_str = eq.split(">>", 1)
+
+    reactants = [s.strip() for s in lhs_str.split("+") if s.strip()]
+    products  = [s.strip() for s in rhs_str.split("+") if s.strip()]
+
+    if not reactants or not products:
+        raise ValueError("Reactants or products are missing.")
+
+    all_compounds = reactants + products
+    n = len(all_compounds)
+
+  
+    comp_atoms: list[dict[str, int]] = []
+    all_elements: list[str] = []
+    for comp in all_compounds:
+        atoms = parse_formula(comp)
+        comp_atoms.append(atoms)
+        for el in atoms:
+            if el not in all_elements:
+                all_elements.append(el)
+
+    m = len(all_elements)
+    matrix = []
+    for el in all_elements:
+        row = []
+        for i, atoms in enumerate(comp_atoms):
+            coeff = atoms.get(el, 0)
+            if i >= len(reactants):  # product side
+                coeff = -coeff
+            row.append(Fraction(coeff))
+        matrix.append(row)
+
+    coeffs = null_space_integer(matrix)
+    if coeffs is None or len(coeffs) != n:
+        raise ValueError("Could not find integer coefficients — equation may be impossible to balance.")
+
+    if any(c <= 0 for c in coeffs):
+        raise ValueError("Balancing produced non-positive coefficients — check your equation.")
+
+    # Format output
+    def fmt_side(compounds, coefs):
+        parts = []
+        for c, coef in zip(compounds, coefs):
+            parts.append(f"{coef}{c}" if coef > 1 else c)
+        return " + ".join(parts)
+
+    lhs_balanced = fmt_side(reactants, coeffs[:len(reactants)])
+    rhs_balanced = fmt_side(products,  coeffs[len(reactants):])
+    return f"{lhs_balanced} → {rhs_balanced}"
+
+
+
+
+EXAMPLES = [
+    "H2 + O2 -> H2O",
+    "Fe + O2 -> Fe2O3",
+    "C3H8 + O2 -> CO2 + H2O",
+    "Al + HCl -> AlCl3 + H2",
+    "KMnO4 + HCl -> KCl + MnCl2 + H2O + Cl2",
+    "Ca3(PO4)2 + SiO2 -> CaSiO3 + P4O10",
+    "C6H12O6 + O2 -> CO2 + H2O",
+]
+
+BANNER = r"""
+╔══════════════════════════════════════════════════════╗
+║       ⚗  Chemical Equation Balancer  ⚗              ║
+║  Balances equations via linear algebra (null space)  ║
+╚══════════════════════════════════════════════════════╝
+"""
+
+
+def interactive():
+    print(BANNER)
+    print("Enter a chemical equation to balance (or 'demo', 'help', 'quit').\n")
+    print("  Format:  Reactant1 + Reactant2 -> Product1 + Product2")
+    print("  Example: Fe + O2 -> Fe2O3\n")
+
+    while True:
+        try:
+            user = input("⟩ ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nGoodbye!")
+            break
+
+        if not user:
+            continue
+        cmd = user.lower()
+
+        if cmd in ("quit", "exit", "q"):
+            print("Goodbye!")
+            break
+
+        elif cmd == "help":
+            print("\nSupported features:")
+            print("  • Elements with multi-letter symbols (e.g. Ca, Fe, Cl)")
+            print("  • Parenthesised groups: Ca3(PO4)2")
+            print("  • Hydrates:             CuSO4·5H2O")
+            print("  • Arrows:               -> → = ⇒ ⟶")
+            print("  • Type 'demo' to run example equations\n")
+
+        elif cmd == "demo":
+            print()
+            for eq in EXAMPLES:
+                try:
+                    result = balance(eq)
+                    print(f"  {eq}")
+                    print(f"  ✓ Balanced: {result}\n")
+                except Exception as e:
+                    print(f"  {eq}")
+                    print(f"  ✗ Error: {e}\n")
+
+        else:
+            try:
+                result = balance(user)
+                print(f"  ✓ {result}\n")
+            except Exception as e:
+                print(f"  ✗ Error: {e}\n")
+
+
+def main():
+    if len(sys.argv) > 1:
+        eq = " ".join(sys.argv[1:])
+        try:
+            print(balance(eq))
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        interactive()
+
+
+if __name__ == "__main__":
+    main()
